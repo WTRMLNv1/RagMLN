@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -5,9 +7,11 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use codesearch_core::{
-    chunk_file, walk_files, Bm25Index, ChunkerConfig, Embedder, OnnxEmbedder, OnnxEmbedderConfig,
+    chunk_file, hybrid_search, walk_files, Bm25Index, Chunk, ChunkerConfig, Embedder,
+    FlatVectorStore, OnnxEmbedder, OnnxEmbedderConfig, SearchConfig, SearchMode, VectorStore,
     WalkerConfig,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(name = "codesearch", about = "Local code RAG and search CLI")]
@@ -92,6 +96,68 @@ enum Commands {
         #[arg(short = 'k', long, default_value_t = 5)]
         top_k: usize,
     },
+
+    /// Build and persist a full search index (chunks, FlatVectorStore, Bm25Index).
+    Index {
+        /// Root repository directory to index.
+        path: PathBuf,
+
+        /// Output directory for index artifacts.
+        #[arg(short, long, default_value = ".codesearch")]
+        out: PathBuf,
+
+        /// Hugging Face model ID (ONNX).
+        #[arg(long, default_value = "Xenova/bge-small-en-v1.5")]
+        model: String,
+
+        /// Model file path inside the Hugging Face repo.
+        #[arg(long, default_value = "onnx/model_quantized.onnx")]
+        model_file: String,
+
+        /// Maximum token length per input before truncation.
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+
+        /// Batch size for embedding inference.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+    },
+
+    /// Search a persisted index using vector, bm25, or hybrid (RRF) mode.
+    Search {
+        /// Directory containing index artifacts written by `codesearch index`.
+        index_dir: PathBuf,
+
+        /// Query string.
+        query: String,
+
+        /// Search mode: vector, bm25, or hybrid.
+        #[arg(long, default_value = "hybrid")]
+        mode: SearchMode,
+
+        /// Number of top results to return.
+        #[arg(short = 'k', long, default_value_t = 10)]
+        top_k: usize,
+
+        /// Candidates to fetch per retriever before RRF fusion.
+        #[arg(long, default_value_t = 50)]
+        candidate_k: usize,
+
+        /// RRF smoothing constant k.
+        #[arg(long, default_value_t = 60.0)]
+        rrf_k: f32,
+
+        /// Optional query prefix (e.g. for BGE query instruction).
+        #[arg(long)]
+        query_prefix: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct IndexMeta {
+    model_id: String,
+    model_file: String,
+    max_tokens: usize,
 }
 
 fn main() -> ExitCode {
@@ -384,6 +450,246 @@ fn main() -> ExitCode {
                 if let Some(c) = chunks.get(&hit.id) {
                     println!(
                         "{}. [{:.3}] {}:{} {:?} `{}` ({})",
+                        rank + 1,
+                        hit.score,
+                        c.path.display(),
+                        c.start_line,
+                        c.kind,
+                        c.name,
+                        c.signature
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Index {
+            path,
+            out,
+            model,
+            model_file,
+            max_tokens,
+            batch_size,
+        } => {
+            let total_t0 = Instant::now();
+            if let Err(err) = fs::create_dir_all(&out) {
+                eprintln!("Error creating {}: {err}", out.display());
+                return ExitCode::FAILURE;
+            }
+
+            let files = match walk_files(&path, &WalkerConfig::default()) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error walking {}: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let chunk_cfg = ChunkerConfig::default();
+            let mut all_chunks: Vec<Chunk> = Vec::new();
+            let mut bm25 = Bm25Index::new();
+            for file in &files {
+                match chunk_file(&path, &file.path, file.language, &chunk_cfg) {
+                    Ok(file_chunks) => {
+                        for chunk in file_chunks {
+                            bm25.insert_chunk(&chunk);
+                            all_chunks.push(chunk);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error chunking {}: {err}", file.path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            eprintln!(
+                "Chunked {} chunks from {} files; loading model {}...",
+                all_chunks.len(),
+                files.len(),
+                model
+            );
+            let embed_cfg = OnnxEmbedderConfig {
+                model_id: model.clone(),
+                model_file: model_file.clone(),
+                max_tokens,
+                batch_size,
+                ..Default::default()
+            };
+            let embedder = match OnnxEmbedder::from_hf(embed_cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("Error loading embedder: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let texts: Vec<String> = all_chunks.iter().map(|c| c.embed_text.clone()).collect();
+            let vectors = match embedder.embed(&texts) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Error embedding chunks: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let mut store = match FlatVectorStore::new(embedder.dim()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Error creating vector store: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            for (chunk, vec) in all_chunks.iter().zip(vectors.iter()) {
+                if let Err(err) = store.insert(chunk.id.clone(), vec) {
+                    eprintln!("Error inserting vector for {}: {err}", chunk.id);
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            if let Err(err) = store.save(out.join("vectors.bin")) {
+                eprintln!("Error saving vectors.bin: {err}");
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = bm25.save(out.join("bm25.json")) {
+                eprintln!("Error saving bm25.json: {err}");
+                return ExitCode::FAILURE;
+            }
+            let chunks_file = match fs::File::create(out.join("chunks.json")) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error creating chunks.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = serde_json::to_writer(BufWriter::new(chunks_file), &all_chunks) {
+                eprintln!("Error writing chunks.json: {err}");
+                return ExitCode::FAILURE;
+            }
+            let meta = IndexMeta {
+                model_id: model,
+                model_file,
+                max_tokens,
+            };
+            let meta_file = match fs::File::create(out.join("meta.json")) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error creating meta.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = serde_json::to_writer_pretty(meta_file, &meta) {
+                eprintln!("Error writing meta.json: {err}");
+                return ExitCode::FAILURE;
+            }
+
+            println!(
+                "Indexed {} chunks into {} in {:.2?}",
+                all_chunks.len(),
+                out.display(),
+                total_t0.elapsed()
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Search {
+            index_dir,
+            query,
+            mode,
+            top_k,
+            candidate_k,
+            rrf_k,
+            query_prefix,
+        } => {
+            let store = match FlatVectorStore::load(index_dir.join("vectors.bin")) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Error loading vectors.bin: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bm25 = match Bm25Index::load(index_dir.join("bm25.json")) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Error loading bm25.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let chunks_file = match fs::File::open(index_dir.join("chunks.json")) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error opening chunks.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let chunks_vec: Vec<Chunk> = match serde_json::from_reader(io::BufReader::new(chunks_file)) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Error reading chunks.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let chunks: HashMap<String, Chunk> =
+                chunks_vec.into_iter().map(|c| (c.id.clone(), c)).collect();
+
+            let embedder_opt: Option<OnnxEmbedder> = if mode != SearchMode::Bm25 {
+                let meta_file = match fs::File::open(index_dir.join("meta.json")) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        eprintln!("Error opening meta.json: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let meta: IndexMeta = match serde_json::from_reader(meta_file) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("Error reading meta.json: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let cfg = OnnxEmbedderConfig {
+                    model_id: meta.model_id,
+                    model_file: meta.model_file,
+                    max_tokens: meta.max_tokens,
+                    ..Default::default()
+                };
+                match OnnxEmbedder::from_hf(cfg) {
+                    Ok(e) => Some(e),
+                    Err(err) => {
+                        eprintln!("Error loading embedder: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let cfg = SearchConfig {
+                mode,
+                top_k,
+                candidate_k,
+                rrf_k,
+                query_prefix,
+            };
+            let t0 = Instant::now();
+            let hits = match hybrid_search(
+                &query,
+                embedder_opt.as_ref().map(|e| e as &dyn Embedder),
+                &store,
+                &bm25,
+                &cfg,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    eprintln!("Search error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let elapsed = t0.elapsed();
+
+            println!("Mode: {:?} | Results: {} | Time: {:.2?}", mode, hits.len(), elapsed);
+            for (rank, hit) in hits.iter().enumerate() {
+                if let Some(c) = chunks.get(&hit.id) {
+                    println!(
+                        "{}. [{:.4}] {}:{} {:?} `{}` ({})",
                         rank + 1,
                         hit.score,
                         c.path.display(),
