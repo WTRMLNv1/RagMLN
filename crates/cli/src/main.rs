@@ -1,9 +1,13 @@
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use codesearch_core::{chunk_file, walk_files, ChunkerConfig, WalkerConfig};
+use codesearch_core::{
+    chunk_file, walk_files, ChunkerConfig, Embedder, OnnxEmbedder, OnnxEmbedderConfig,
+    WalkerConfig,
+};
 
 #[derive(Parser)]
 #[command(name = "codesearch", about = "Local code RAG and search CLI")]
@@ -40,6 +44,28 @@ enum Commands {
         /// Approximate token threshold below which consts/statics/type aliases merge into misc.
         #[arg(long, default_value_t = ChunkerConfig::default().min_tiny_tokens)]
         min_tiny_tokens: usize,
+    },
+
+    /// Walk, chunk, and embed a repository, reporting baseline timing and determinism check.
+    Embed {
+        /// Root directory to walk, chunk, and embed.
+        path: PathBuf,
+
+        /// Hugging Face model ID (ONNX).
+        #[arg(long, default_value = "Xenova/bge-small-en-v1.5")]
+        model: String,
+
+        /// Model file path inside the Hugging Face repo.
+        #[arg(long, default_value = "onnx/model_quantized.onnx")]
+        model_file: String,
+
+        /// Batch size for embedding inference.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+
+        /// Maximum file size in bytes.
+        #[arg(long, default_value_t = WalkerConfig::default().max_file_size)]
+        max_size: u64,
     },
 }
 
@@ -128,6 +154,118 @@ fn main() -> ExitCode {
                 total_chunks,
                 files_with_chunks,
                 files.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Commands::Embed {
+            path,
+            model,
+            model_file,
+            batch_size,
+            max_size,
+        } => {
+            let walk_start = Instant::now();
+            let files = match walk_files(
+                &path,
+                &WalkerConfig {
+                    max_file_size: max_size,
+                },
+            ) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error walking {}: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let chunk_cfg = ChunkerConfig::default();
+            let mut texts = Vec::new();
+            for file in &files {
+                match chunk_file(&path, &file.path, file.language, &chunk_cfg) {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            texts.push(chunk.embed_text);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error chunking {}: {err}", file.path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let prep_elapsed = walk_start.elapsed();
+
+            let load_start = Instant::now();
+            eprintln!("Loading model {model} ({model_file})...");
+            let embed_cfg = OnnxEmbedderConfig {
+                model_id: model,
+                model_file,
+                batch_size,
+                ..Default::default()
+            };
+            let embedder = match OnnxEmbedder::from_hf(embed_cfg) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("Error loading embedder: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let load_elapsed = load_start.elapsed();
+
+            let embed_start = Instant::now();
+            let vectors = match embedder.embed(&texts) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("Error embedding chunks: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let embed_elapsed = embed_start.elapsed();
+
+            if let (Some(first_text), Some(first_vec)) = (texts.first(), vectors.first()) {
+                let single_a = match embedder.embed(std::slice::from_ref(first_text)) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("Error re-embedding sample: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let single_b = match embedder.embed(std::slice::from_ref(first_text)) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("Error re-embedding sample: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let same_call_diff = single_a[0]
+                    .iter()
+                    .zip(single_b[0].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let batch_vs_single_diff = first_vec
+                    .iter()
+                    .zip(single_a[0].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let norm: f32 = first_vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+                println!(
+                    "Determinism same-input max_diff: {same_call_diff:.2e}, batch-vs-single max_diff: {batch_vs_single_diff:.2e}, L2 norm: {norm:.6}"
+                );
+            }
+
+            let chunks_per_sec = if embed_elapsed.as_secs_f64() > 0.0 {
+                vectors.len() as f64 / embed_elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+
+            println!("Model: {} (dim={})", embedder.model_name(), embedder.dim());
+            println!("Chunks embedded: {}", vectors.len());
+            println!("Walk + chunk time: {:.2?}", prep_elapsed);
+            println!("Model load time:   {:.2?}", load_elapsed);
+            println!(
+                "Embed time:        {:.2?} ({:.1} chunks/s)",
+                embed_elapsed, chunks_per_sec
             );
             ExitCode::SUCCESS
         }
