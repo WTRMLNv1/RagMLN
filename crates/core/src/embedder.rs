@@ -7,7 +7,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use rayon::prelude::*;
 use thiserror::Error;
-use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{Tokenizer, TruncationParams};
 
 /// Errors produced during embedder initialization or inference.
 #[derive(Debug, Error)]
@@ -55,6 +55,16 @@ pub enum PoolingStrategy {
     Mean,
 }
 
+/// Token-length statistics collected during embedding.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmbedStats {
+    pub count: usize,
+    pub p50_tokens: usize,
+    pub p95_tokens: usize,
+    pub max_tokens_seen: usize,
+    pub truncated_count: usize,
+}
+
 /// Configuration for [`OnnxEmbedder`].
 #[derive(Debug, Clone)]
 pub struct OnnxEmbedderConfig {
@@ -63,30 +73,28 @@ pub struct OnnxEmbedderConfig {
     pub tokenizer_file: String,
     pub max_tokens: usize,
     pub batch_size: usize,
+    /// Maximum padded tokens (`batch_len * seq_len`) per inference batch.
+    pub max_batch_tokens: usize,
     pub pooling: PoolingStrategy,
     pub intra_threads: usize,
 }
 
 impl Default for OnnxEmbedderConfig {
     fn default() -> Self {
+        let physical_cores = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(4);
         Self {
             model_id: "Xenova/bge-small-en-v1.5".to_string(),
             model_file: "onnx/model_quantized.onnx".to_string(),
             tokenizer_file: "tokenizer.json".to_string(),
             max_tokens: 512,
             batch_size: 32,
+            max_batch_tokens: 4096,
             pooling: PoolingStrategy::Cls,
-            intra_threads: rayon::current_num_threads().max(1),
+            intra_threads: physical_cores,
         }
     }
-}
-
-struct TokenizedBatch {
-    batch_size: usize,
-    seq_len: usize,
-    input_ids: Vec<i64>,
-    attention_mask: Vec<i64>,
-    token_type_ids: Vec<i64>,
 }
 
 /// Local CPU embedder backed by ONNX Runtime (`ort`) and Hugging Face `tokenizers`.
@@ -124,11 +132,6 @@ impl OnnxEmbedder {
                 ..Default::default()
             }))
             .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
-
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            ..Default::default()
-        }));
 
         let env = ort::init().build()?;
         let mut session = Session::builder(&env)?
@@ -175,82 +178,96 @@ impl OnnxEmbedder {
         })
     }
 
-    fn tokenize_batch(&self, batch: &[String]) -> Result<TokenizedBatch, EmbedError> {
-        let encodings = self
-            .tokenizer
-            .encode_batch(batch.to_vec(), true)
-            .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
-
-        let batch_size = encodings.len();
-        let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
-        let total = batch_size * seq_len;
-
-        let mut input_ids = Vec::with_capacity(total);
-        let mut attention_mask = Vec::with_capacity(total);
-        let mut token_type_ids = Vec::with_capacity(total);
-
-        for enc in &encodings {
-            input_ids.extend(enc.get_ids().iter().map(|&id| id as i64));
-            attention_mask.extend(enc.get_attention_mask().iter().map(|&m| m as i64));
-            token_type_ids.extend(enc.get_type_ids().iter().map(|&t| t as i64));
-        }
-
-        Ok(TokenizedBatch {
-            batch_size,
-            seq_len,
-            input_ids,
-            attention_mask,
-            token_type_ids,
-        })
-    }
-}
-
-impl Embedder for OnnxEmbedder {
-    fn model_name(&self) -> &str {
-        &self.model_name
-    }
-
-    fn dim(&self) -> usize {
-        self.dim
-    }
-
-    fn max_tokens(&self) -> usize {
-        self.config.max_tokens
-    }
-
-    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    /// Embeds `texts` and also returns token-length distribution statistics.
+    pub fn embed_with_stats(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, EmbedStats), EmbedError> {
         if texts.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), EmbedStats::default()));
         }
 
-        let batch_size = self.config.batch_size.max(1);
-
-        // Sort indices by text length so batches pad to similar lengths instead of
-        // padding short chunks to 512 tokens whenever one long chunk is present.
-        let mut order: Vec<usize> = (0..texts.len()).collect();
-        order.sort_unstable_by_key(|&i| texts[i].len());
-
-        // Tokenize all length-sorted batches in parallel using rayon.
-        let batches: Vec<(&[usize], TokenizedBatch)> = order
-            .par_chunks(batch_size)
-            .map(|idx_chunk| {
-                let batch_texts: Vec<String> =
-                    idx_chunk.iter().map(|&i| texts[i].clone()).collect();
-                let tokenized = self.tokenize_batch(&batch_texts)?;
-                Ok((idx_chunk, tokenized))
+        // Tokenize all inputs in parallel without padding first so we get exact token lengths
+        // for stats and length-sorted adaptive batching.
+        let mut raw_encodings: Vec<(usize, Vec<u32>, Vec<u32>, Vec<u32>)> = texts
+            .par_iter()
+            .enumerate()
+            .map(|(idx, text)| {
+                let enc = self
+                    .tokenizer
+                    .encode(text.as_str(), true)
+                    .map_err(|e| EmbedError::Tokenizer(e.to_string()))?;
+                Ok((
+                    idx,
+                    enc.get_ids().to_vec(),
+                    enc.get_attention_mask().to_vec(),
+                    enc.get_type_ids().to_vec(),
+                ))
             })
             .collect::<Result<Vec<_>, EmbedError>>()?;
 
-        let mut all_embeddings = vec![Vec::new(); texts.len()];
+        // Sort by token length ascending.
+        raw_encodings.sort_unstable_by_key(|(_, ids, _, _)| ids.len());
+
+        let n = raw_encodings.len();
+        let lengths: Vec<usize> = raw_encodings.iter().map(|(_, ids, _, _)| ids.len()).collect();
+        let stats = EmbedStats {
+            count: n,
+            p50_tokens: lengths[n / 2],
+            p95_tokens: lengths[((n as f64 * 0.95) as usize).min(n - 1)],
+            max_tokens_seen: *lengths.last().unwrap_or(&0),
+            truncated_count: lengths
+                .iter()
+                .filter(|&&len| len >= self.config.max_tokens)
+                .count(),
+        };
+
+        let max_batch_size = self.config.batch_size.max(1);
+        let max_batch_tokens = self.config.max_batch_tokens.max(self.config.max_tokens);
+
+        let mut all_embeddings = vec![Vec::new(); n];
         let mut session = self.session.lock().expect("ONNX session mutex poisoned");
 
-        for (idx_chunk, batch) in batches {
-            let shape = [batch.batch_size, batch.seq_len];
-            let ids_tensor = Tensor::from_array((shape, batch.input_ids))?;
-            let mask_tensor = Tensor::from_array((shape, batch.attention_mask.clone()))?;
+        let mut start = 0usize;
+        while start < n {
+            let mut end = start + 1;
+            while end < n && (end - start) < max_batch_size {
+                let next_seq_len = raw_encodings[end].1.len();
+                let next_batch_len = end - start + 1;
+                if next_batch_len * next_seq_len > max_batch_tokens {
+                    break;
+                }
+                end += 1;
+            }
+
+            let slice = &raw_encodings[start..end];
+            let batch_size = slice.len();
+            let seq_len = slice.last().map(|(_, ids, _, _)| ids.len()).unwrap_or(0);
+            let total = batch_size * seq_len;
+
+            let mut input_ids = vec![0i64; total];
+            let mut attention_mask = vec![0i64; total];
+            let mut token_type_ids = vec![0i64; total];
+
+            for (b, (_, ids, mask, types)) in slice.iter().enumerate() {
+                let offset = b * seq_len;
+                for (i, &id) in ids.iter().enumerate() {
+                    input_ids[offset + i] = id as i64;
+                }
+                for (i, &m) in mask.iter().enumerate() {
+                    attention_mask[offset + i] = m as i64;
+                }
+                for (i, &t) in types.iter().enumerate() {
+                    token_type_ids[offset + i] = t as i64;
+                }
+            }
+
+            let shape = [batch_size, seq_len];
+            let ids_tensor = Tensor::from_array((shape, input_ids))?;
+            let mask_tensor = Tensor::from_array((shape, attention_mask.clone()))?;
 
             let outputs = if self.has_token_type_ids {
-                let types_tensor = Tensor::from_array((shape, batch.token_type_ids))?;
+                let types_tensor = Tensor::from_array((shape, token_type_ids))?;
                 session.run(ort::inputs![
                     "input_ids" => ids_tensor,
                     "attention_mask" => mask_tensor,
@@ -270,18 +287,39 @@ impl Embedder for OnnxEmbedder {
 
             let pooled = pool_and_normalize(
                 hidden_states,
-                &batch.attention_mask,
-                batch.batch_size,
-                batch.seq_len,
+                &attention_mask,
+                batch_size,
+                seq_len,
                 self.dim,
                 self.config.pooling,
             );
-            for (&orig_idx, vec) in idx_chunk.iter().zip(pooled) {
-                all_embeddings[orig_idx] = vec;
+            for ((orig_idx, _, _, _), vec) in slice.iter().zip(pooled) {
+                all_embeddings[*orig_idx] = vec;
             }
+
+            start = end;
         }
 
-        Ok(all_embeddings)
+        Ok((all_embeddings, stats))
+    }
+}
+
+impl Embedder for OnnxEmbedder {
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.config.max_tokens
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let (vecs, _) = self.embed_with_stats(texts)?;
+        Ok(vecs)
     }
 }
 

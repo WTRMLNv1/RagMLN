@@ -63,6 +63,18 @@ enum Commands {
         #[arg(long, default_value_t = 32)]
         batch_size: usize,
 
+        /// Maximum token length per input before truncation.
+        #[arg(long, default_value_t = 512)]
+        max_tokens: usize,
+
+        /// Maximum padded tokens (`batch * seq_len`) per inference batch.
+        #[arg(long, default_value_t = 4096)]
+        max_batch_tokens: usize,
+
+        /// ONNX Runtime intra-op thread count (defaults to physical cores).
+        #[arg(long)]
+        threads: Option<usize>,
+
         /// Maximum file size in bytes.
         #[arg(long, default_value_t = WalkerConfig::default().max_file_size)]
         max_size: u64,
@@ -162,6 +174,9 @@ fn main() -> ExitCode {
             model,
             model_file,
             batch_size,
+            max_tokens,
+            max_batch_tokens,
+            threads,
             max_size,
         } => {
             let walk_start = Instant::now();
@@ -180,9 +195,13 @@ fn main() -> ExitCode {
 
             let chunk_cfg = ChunkerConfig::default();
             let mut texts = Vec::new();
+            let mut zero_chunk_files = Vec::new();
             for file in &files {
                 match chunk_file(&path, &file.path, file.language, &chunk_cfg) {
                     Ok(chunks) => {
+                        if chunks.is_empty() {
+                            zero_chunk_files.push(file.path.display().to_string());
+                        }
                         for chunk in chunks {
                             texts.push(chunk.embed_text);
                         }
@@ -197,12 +216,18 @@ fn main() -> ExitCode {
 
             let load_start = Instant::now();
             eprintln!("Loading model {model} ({model_file})...");
-            let embed_cfg = OnnxEmbedderConfig {
+            let mut embed_cfg = OnnxEmbedderConfig {
                 model_id: model,
                 model_file,
                 batch_size,
+                max_tokens,
+                max_batch_tokens,
                 ..Default::default()
             };
+            if let Some(t) = threads {
+                embed_cfg.intra_threads = t.max(1);
+            }
+            let used_threads = embed_cfg.intra_threads;
             let embedder = match OnnxEmbedder::from_hf(embed_cfg) {
                 Ok(e) => e,
                 Err(err) => {
@@ -213,7 +238,7 @@ fn main() -> ExitCode {
             let load_elapsed = load_start.elapsed();
 
             let embed_start = Instant::now();
-            let vectors = match embedder.embed(&texts) {
+            let (vectors, stats) = match embedder.embed_with_stats(&texts) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("Error embedding chunks: {err}");
@@ -242,31 +267,66 @@ fn main() -> ExitCode {
                     .zip(single_b[0].iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
-                let batch_vs_single_diff = first_vec
+                let batch_vs_single_cosine: f32 = first_vec
                     .iter()
                     .zip(single_a[0].iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                    .map(|(a, b)| a * b)
+                    .sum();
                 let norm: f32 = first_vec.iter().map(|x| x * x).sum::<f32>().sqrt();
                 println!(
-                    "Determinism same-input max_diff: {same_call_diff:.2e}, batch-vs-single max_diff: {batch_vs_single_diff:.2e}, L2 norm: {norm:.6}"
+                    "Determinism same-input max_diff: {same_call_diff:.2e}, batch-vs-single cosine: {batch_vs_single_cosine:.6}, L2 norm: {norm:.6}"
                 );
             }
+
+            // Measure warm single-query latency (20 iterations).
+            let query = vec!["Represent this sentence for searching relevant passages: find order execution risk check".to_string()];
+            let _ = embedder.embed(&query); // warmup
+            let mut q_times_ms = Vec::with_capacity(20);
+            for _ in 0..20 {
+                let t0 = Instant::now();
+                if let Err(err) = embedder.embed(&query) {
+                    eprintln!("Error benchmarking query: {err}");
+                    return ExitCode::FAILURE;
+                }
+                q_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            q_times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q_p50 = q_times_ms[q_times_ms.len() / 2];
+            let q_p95 = q_times_ms[((q_times_ms.len() as f64 * 0.95) as usize).min(q_times_ms.len() - 1)];
 
             let chunks_per_sec = if embed_elapsed.as_secs_f64() > 0.0 {
                 vectors.len() as f64 / embed_elapsed.as_secs_f64()
             } else {
                 0.0
             };
+            let cap_pct = if stats.count > 0 {
+                (stats.truncated_count as f64 / stats.count as f64) * 100.0
+            } else {
+                0.0
+            };
 
-            println!("Model: {} (dim={})", embedder.model_name(), embedder.dim());
-            println!("Chunks embedded: {}", vectors.len());
+            println!(
+                "Model: {} (dim={}, max_tokens={}, threads={})",
+                embedder.model_name(),
+                embedder.dim(),
+                embedder.max_tokens(),
+                used_threads
+            );
+            println!("Chunks embedded: {} (from {}/{} files)", vectors.len(), files.len() - zero_chunk_files.len(), files.len());
+            println!(
+                "Token lengths: p50={}, p95={}, max={}, at_cap={} ({:.1}%)",
+                stats.p50_tokens, stats.p95_tokens, stats.max_tokens_seen, stats.truncated_count, cap_pct
+            );
             println!("Walk + chunk time: {:.2?}", prep_elapsed);
             println!("Model load time:   {:.2?}", load_elapsed);
             println!(
                 "Embed time:        {:.2?} ({:.1} chunks/s)",
                 embed_elapsed, chunks_per_sec
             );
+            println!("Warm query latency (20 runs): p50={q_p50:.2}ms, p95={q_p95:.2}ms");
+            if !zero_chunk_files.is_empty() {
+                println!("Zero-chunk files ({}): {}", zero_chunk_files.len(), zero_chunk_files.join(", "));
+            }
             ExitCode::SUCCESS
         }
     }
