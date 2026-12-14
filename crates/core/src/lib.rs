@@ -1,8 +1,10 @@
+pub mod bm25;
 pub mod chunker;
 pub mod embedder;
 pub mod vector_store;
 pub mod walker;
 
+pub use bm25::{tokenize_code, Bm25Error, Bm25Index};
 pub use chunker::{chunk_file, chunk_source, Chunk, ChunkError, ChunkKind, ChunkerConfig};
 pub use embedder::{
     EmbedError, EmbedStats, Embedder, OnnxEmbedder, OnnxEmbedderConfig, PoolingStrategy,

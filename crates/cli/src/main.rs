@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use codesearch_core::{
-    chunk_file, walk_files, ChunkerConfig, Embedder, OnnxEmbedder, OnnxEmbedderConfig,
+    chunk_file, walk_files, Bm25Index, ChunkerConfig, Embedder, OnnxEmbedder, OnnxEmbedderConfig,
     WalkerConfig,
 };
 
@@ -78,6 +78,19 @@ enum Commands {
         /// Maximum file size in bytes.
         #[arg(long, default_value_t = WalkerConfig::default().max_file_size)]
         max_size: u64,
+    },
+
+    /// Walk, chunk, and search a repository with BM25.
+    Bm25 {
+        /// Root directory to index and search.
+        path: PathBuf,
+
+        /// Query string.
+        query: String,
+
+        /// Number of top results to return.
+        #[arg(short = 'k', long, default_value_t = 5)]
+        top_k: usize,
     },
 }
 
@@ -326,6 +339,60 @@ fn main() -> ExitCode {
             println!("Warm query latency (20 runs): p50={q_p50:.2}ms, p95={q_p95:.2}ms");
             if !zero_chunk_files.is_empty() {
                 println!("Zero-chunk files ({}): {}", zero_chunk_files.len(), zero_chunk_files.join(", "));
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Bm25 { path, query, top_k } => {
+            let t0 = Instant::now();
+            let files = match walk_files(&path, &WalkerConfig::default()) {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("Error walking {}: {err}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let chunk_cfg = ChunkerConfig::default();
+            let mut chunks = std::collections::HashMap::new();
+            let mut index = Bm25Index::new();
+            for file in &files {
+                match chunk_file(&path, &file.path, file.language, &chunk_cfg) {
+                    Ok(file_chunks) => {
+                        for chunk in file_chunks {
+                            index.insert_chunk(&chunk);
+                            chunks.insert(chunk.id.clone(), chunk);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error chunking {}: {err}", file.path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let index_elapsed = t0.elapsed();
+
+            let search_t0 = Instant::now();
+            let hits = index.search(&query, top_k);
+            let search_elapsed = search_t0.elapsed();
+
+            println!(
+                "Indexed {} chunks in {:.2?}; BM25 search in {:.2?}:",
+                index.len(),
+                index_elapsed,
+                search_elapsed
+            );
+            for (rank, hit) in hits.iter().enumerate() {
+                if let Some(c) = chunks.get(&hit.id) {
+                    println!(
+                        "{}. [{:.3}] {}:{} {:?} `{}` ({})",
+                        rank + 1,
+                        hit.score,
+                        c.path.display(),
+                        c.start_line,
+                        c.kind,
+                        c.name,
+                        c.signature
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
